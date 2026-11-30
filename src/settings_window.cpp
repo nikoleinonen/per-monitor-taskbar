@@ -137,8 +137,9 @@ void EnableDarkModeSupport() {
       GetProcAddress(theme, MAKEINTRESOURCEA(104)));
   auto flush = reinterpret_cast<void(WINAPI *)()>(
       GetProcAddress(theme, MAKEINTRESOURCEA(136)));
+  constexpr int kAllowDark = 1; // follow the system app theme
   if (setPreferred)
-    setPreferred(1); // AllowDark: follow the system app theme
+    setPreferred(kAllowDark);
   if (refresh)
     refresh();
   if (flush)

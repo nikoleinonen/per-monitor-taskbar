@@ -247,7 +247,7 @@ BOOL CALLBACK NotifyZoomedProc(HWND hwnd, LPARAM lp) {
   const auto *ctx = reinterpret_cast<const ZoomedNotify *>(lp);
   if (MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != ctx->monitor)
     return TRUE;
-  // Posted so a hung window cannot stall the timer.
+  // Does not wait on another thread's window, so a hung window cannot stall the timer.
   SendNotifyMessageW(hwnd, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
   return TRUE;
 }
