@@ -24,6 +24,12 @@ void SavePreference(const std::wstring &deviceName, bool autoHide);
 void SaveFullWorkAreaPreference(const std::wstring &deviceName,
                                 bool fullWorkArea);
 
+// When on, a borderless window that covers the monitor does not keep the
+// taskbar underneath it. Off by default so a click at the bottom of a
+// borderless game does not raise the bar.
+bool GetEnableBorderless();
+void SaveEnableBorderless(bool enable);
+
 // The single Windows auto-hide toggle. This app turns it off and hides
 // taskbars itself.
 bool GetGlobalAutoHide();
