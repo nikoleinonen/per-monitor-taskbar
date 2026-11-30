@@ -4,6 +4,8 @@
 
 class Application {
 public:
+  static constexpr UINT kShowSettingsMsg = WM_APP + 1;
+
   Application();
   ~Application();
 

@@ -2,8 +2,7 @@
 #include "pmt_version.h"
 #include "resource.h"
 
-// Embed application manifest
-1 24 "app.manifest"
+CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "app.manifest"
 
 IDI_APP ICON "app.ico"
 IDI_TRAY_DARK ICON "tray_dark.ico"

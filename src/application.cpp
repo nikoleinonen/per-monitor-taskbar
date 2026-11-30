@@ -11,7 +11,6 @@
 namespace {
 
 constexpr UINT kTrayCallbackMsg = WM_USER + 1;
-constexpr UINT kShowSettingsMsg = WM_APP + 1;
 constexpr UINT kTrayIconId = 1;
 
 constexpr UINT_PTR kEnforceTimerId = 1;
@@ -371,7 +370,7 @@ LRESULT CALLBACK Application::HostWndProc(HWND hwnd, UINT msg, WPARAM wParam,
     }
     return 0;
 
-  case kShowSettingsMsg:
+  case Application::kShowSettingsMsg:
     if (app)
       app->ShowSettings();
     return 0;

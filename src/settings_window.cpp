@@ -75,6 +75,7 @@ struct State {
   std::vector<MonitorRow> monitors;
   HWND title = nullptr;
   HWND hint = nullptr;
+  HWND borderlessCheckbox = nullptr;
   HWND startupCheckbox = nullptr;
   HWND applyButton = nullptr;
   bool originalStartup = false;
@@ -136,8 +137,9 @@ void EnableDarkModeSupport() {
       GetProcAddress(theme, MAKEINTRESOURCEA(104)));
   auto flush = reinterpret_cast<void(WINAPI *)()>(
       GetProcAddress(theme, MAKEINTRESOURCEA(136)));
+  constexpr int kAllowDark = 1; // follow the system app theme
   if (setPreferred)
-    setPreferred(1); // AllowDark: follow the system app theme
+    setPreferred(kAllowDark);
   if (refresh)
     refresh();
   if (flush)
@@ -301,6 +303,7 @@ void UpdateThemeColors(State *st) {
 void StyleAllControls(State *st) {
   StyleControl(st->title, ControlKind::Static, st->dark);
   StyleControl(st->hint, ControlKind::Static, st->dark);
+  StyleControl(st->borderlessCheckbox, ControlKind::Check, st->dark);
   StyleControl(st->startupCheckbox, ControlKind::Check, st->dark);
   StyleControl(st->applyButton, ControlKind::Push, st->dark);
   for (const auto &row : st->monitors) {
@@ -371,6 +374,7 @@ void Layout(HWND wnd, State *st, UINT dpi) {
     st->font = font;
     SetControlFont(st->title, font);
     SetControlFont(st->hint, font);
+    SetControlFont(st->borderlessCheckbox, font);
     SetControlFont(st->startupCheckbox, font);
     SetControlFont(st->applyButton, font);
     for (const auto &row : st->monitors) {
@@ -402,6 +406,8 @@ void Layout(HWND wnd, State *st, UINT dpi) {
   }
 
   y += s(8);
+  MoveControl(st->borderlessCheckbox, pad, y, contentW, s(24));
+  y += s(28);
   MoveControl(st->startupCheckbox, pad, y, contentW, s(24));
   y += s(36);
   MoveControl(st->applyButton, pad, y, s(90), s(28));
@@ -508,6 +514,14 @@ void OnCreate(HWND wnd) {
   Application *app = Application::Get();
   st->originalStartup = app ? app->GetStartWithWindows() : false;
 
+  st->borderlessCheckbox = CreateWindowExW(
+      0, L"BUTTON", L"Enable for borderless windows",
+      WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, wnd,
+      reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BORDERLESS)), hInst,
+      nullptr);
+  SendMessageW(st->borderlessCheckbox, BM_SETCHECK,
+               taskbar::GetEnableBorderless() ? BST_CHECKED : BST_UNCHECKED, 0);
+
   st->startupCheckbox = CreateWindowExW(
       0, L"BUTTON", L"Start with Windows",
       WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, wnd,
@@ -540,6 +554,9 @@ void OnApply(HWND wnd) {
       st->originalStartup = startupChecked;
     }
   }
+
+  taskbar::SaveEnableBorderless(
+      SendMessageW(st->borderlessCheckbox, BM_GETCHECK, 0, 0) == BST_CHECKED);
 
   for (const auto &row : st->monitors) {
     bool checked = SendMessageW(row.checkbox, BM_GETCHECK, 0, 0) == BST_CHECKED;

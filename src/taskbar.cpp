@@ -3,7 +3,10 @@
 #include "monitor.h"
 #include "registry_key.h"
 
+#include <dwmapi.h>
+#include <objbase.h>
 #include <shellapi.h>
+#include <shobjidl.h>
 #include <windows.h>
 
 #include <cstring>
@@ -21,6 +24,10 @@ constexpr const wchar_t *kFullWorkAreaKey = L"Software\\PerMonitorTaskbar\\FullW
 constexpr const wchar_t *kWorkAreaKey = L"Software\\PerMonitorTaskbar\\WorkArea";
 constexpr int kHotZonePixels = 48;
 constexpr int kEdgeHotZonePixels = 2;
+// Shell fullscreen detection uses a couple of pixels of slop.
+constexpr int kCoverSlopPixels = 2;
+// Set on covering windows so cleanup can remove NonRudeHWND again.
+constexpr const wchar_t *kMarkedNonRudeProp = L"PerMonitorTaskbar.NonRude";
 
 struct TaskbarWindow {
   HWND hwnd;
@@ -78,6 +85,14 @@ std::optional<bool> LoadFullWorkArea(const std::wstring &deviceName) {
   return std::nullopt;
 }
 
+bool LoadBorderless() {
+  RegKey key;
+  if (!key.Open(HKEY_CURRENT_USER, kAppKey))
+    return false;
+  auto val = key.ReadDword(L"Borderless");
+  return val.value_or(0) != 0;
+}
+
 std::wstring BuildDisplayLabel(const monitor::Info &mon) {
   int w = mon.bounds.right - mon.bounds.left;
   int h = mon.bounds.bottom - mon.bounds.top;
@@ -106,7 +121,11 @@ struct ManagedTaskbar {
 };
 
 std::vector<ManagedTaskbar> g_managed;
+// Top-level windows currently covering a monitor whose work area is expanded.
+// Refreshed at the start of each Enforce pass.
+std::vector<HWND> g_covering;
 bool g_active = false;
+bool g_borderless = false;
 
 bool IsCursorInHotZone(const POINT &pt, const ManagedTaskbar &mt) {
   if (pt.x < mt.monitorBounds.left || pt.x >= mt.monitorBounds.right)
@@ -228,7 +247,7 @@ BOOL CALLBACK NotifyZoomedProc(HWND hwnd, LPARAM lp) {
   const auto *ctx = reinterpret_cast<const ZoomedNotify *>(lp);
   if (MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != ctx->monitor)
     return TRUE;
-  // Posted so a hung window cannot stall the timer.
+  // Does not wait on another thread's window, so a hung window cannot stall the timer.
   SendNotifyMessageW(hwnd, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
   return TRUE;
 }
@@ -456,6 +475,151 @@ void MaintainWorkArea(ManagedTaskbar &mt) {
     mt.workAreaRetryAfter = now + 1000;
 }
 
+bool CoversMonitor(HWND hwnd, const RECT &monitor) {
+  RECT rc{};
+  if (!GetWindowRect(hwnd, &rc))
+    return false;
+  return rc.left <= monitor.left + kCoverSlopPixels &&
+         rc.top <= monitor.top + kCoverSlopPixels &&
+         rc.right >= monitor.right - kCoverSlopPixels &&
+         rc.bottom >= monitor.bottom - kCoverSlopPixels;
+}
+
+bool IsCloaked(HWND hwnd) {
+  DWORD cloaked = 0;
+  const HRESULT hr =
+      DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+  return SUCCEEDED(hr) && cloaked != 0;
+}
+
+// The touch keyboard's host covers the monitor without being an app window.
+bool IsInputHost(HWND hwnd) {
+  wchar_t cls[64];
+  if (GetClassNameW(hwnd, cls, 64) == 0)
+    return false;
+  return _wcsicmp(cls, L"Windows.UI.Core.CoreWindow") == 0;
+}
+
+ITaskbarList2 *TaskbarList() {
+  static ITaskbarList2 *list = nullptr;
+  static bool tried = false;
+  if (tried)
+    return list;
+  tried = true;
+
+  const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  if (FAILED(init) && init != RPC_E_CHANGED_MODE)
+    return nullptr;
+
+  ITaskbarList2 *created = nullptr;
+  if (FAILED(CoCreateInstance(CLSID_TaskbarList, nullptr, CLSCTX_INPROC_SERVER,
+                              IID_PPV_ARGS(&created))))
+    return nullptr;
+  if (FAILED(created->HrInit())) {
+    created->Release();
+    return nullptr;
+  }
+  list = created;
+  return list;
+}
+
+// A window that fills the monitor (Steam's custom frame, a borderless game)
+// is classified by the shell as fullscreen, which keeps the taskbar under it.
+// NonRudeHWND turns that classification off. Only windows this process marked
+// are cleared later.
+void EnsureNonRude(HWND hwnd) {
+  if (GetPropW(hwnd, kMarkedNonRudeProp) || GetPropW(hwnd, L"NonRudeHWND"))
+    return;
+  if (!SetPropW(hwnd, L"NonRudeHWND", reinterpret_cast<HANDLE>(TRUE)))
+    return;
+  if (!SetPropW(hwnd, kMarkedNonRudeProp, reinterpret_cast<HANDLE>(TRUE)))
+    RemovePropW(hwnd, L"NonRudeHWND");
+}
+
+void UnmarkFullscreen(HWND hwnd) {
+  if (ITaskbarList2 *list = TaskbarList())
+    list->MarkFullscreenWindow(hwnd, FALSE);
+}
+
+BOOL CALLBACK ClearDisarmedProc(HWND hwnd, LPARAM) {
+  if (!GetPropW(hwnd, kMarkedNonRudeProp))
+    return TRUE;
+  RemovePropW(hwnd, L"NonRudeHWND");
+  RemovePropW(hwnd, kMarkedNonRudeProp);
+  return TRUE;
+}
+
+void ClearDisarmedWindows() {
+  EnumWindows(ClearDisarmedProc, 0);
+  g_covering.clear();
+}
+
+BOOL CALLBACK CollectCoveringProc(HWND hwnd, LPARAM) {
+  if (!IsWindowVisible(hwnd) || IsIconic(hwnd))
+    return TRUE;
+  if (IsShellOrDesktop(hwnd) || IsInputHost(hwnd))
+    return TRUE;
+
+  for (const auto &mt : g_managed) {
+    if (!mt.fullWorkArea || !IsWindow(mt.hwnd))
+      continue;
+    if (!CoversMonitor(hwnd, mt.monitorBounds) || IsCloaked(hwnd))
+      continue;
+    EnsureNonRude(hwnd);
+    g_covering.push_back(hwnd);
+    break;
+  }
+  return TRUE;
+}
+
+void RefreshCoveringWindows() {
+  g_covering.clear();
+  if (!g_borderless)
+    return;
+  for (const auto &mt : g_managed) {
+    if (mt.fullWorkArea && IsWindow(mt.hwnd)) {
+      EnumWindows(CollectCoveringProc, 0);
+      return;
+    }
+  }
+}
+
+void UnmarkCovering(const RECT &monitor) {
+  // Copy: MarkFullscreenWindow can pump messages and re-enter Enforce.
+  const std::vector<HWND> covering = g_covering;
+  for (HWND hwnd : covering) {
+    if (!IsWindow(hwnd) || !CoversMonitor(hwnd, monitor))
+      continue;
+    EnsureNonRude(hwnd);
+    UnmarkFullscreen(hwnd);
+  }
+}
+
+// The shell moves this bar to the bottom of the z-order while a covering
+// window is active. Put it back while it is revealed.
+void KeepTaskbarAbove(const ManagedTaskbar &mt) {
+  if (!mt.fullWorkArea || mt.hidden || !IsWindow(mt.hwnd))
+    return;
+
+  const bool topmost =
+      (GetWindowLongPtrW(mt.hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+  if (topmost) {
+    RECT rc{};
+    if (!GetWindowRect(mt.hwnd, &rc))
+      return;
+    const POINT pt{(rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2};
+    const HWND hit = WindowFromPoint(pt);
+    const HWND root = hit ? GetAncestor(hit, GA_ROOT) : nullptr;
+    if (!root || root == mt.hwnd || IsShellOrDesktop(root) ||
+        !CoversMonitor(root, mt.monitorBounds))
+      return;
+  }
+
+  UnmarkCovering(mt.monitorBounds);
+  SetWindowPos(mt.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+               SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
 // Transparency and click-through, in place. Moving a secondary bar past the
 // monitor edge paints it onto any display stacked underneath.
 void DoHide(ManagedTaskbar &mt) {
@@ -467,14 +631,20 @@ void DoHide(ManagedTaskbar &mt) {
 }
 
 void DoShow(ManagedTaskbar &mt) {
+  if (mt.fullWorkArea && g_borderless)
+    UnmarkCovering(mt.monitorBounds);
   RestoreWindowVisuals(mt.hwnd, mt.originalExStyle);
   if (mt.fullWorkArea) {
     // The bar stays in the strip the maximized window now occupies, so it
-    // has to come up above that window.
+    // has to come up above that window. With borderless reveal on, one raise
+    // is not enough: the shell puts the bar back under a window it has
+    // classified as fullscreen.
     SetWindowPos(mt.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
   }
   mt.hidden = false;
+  if (g_borderless)
+    KeepTaskbarAbove(mt);
 }
 
 void DoRestore(ManagedTaskbar &mt) {
@@ -540,6 +710,7 @@ void RecoverFromCrash() {
   // as "original" and restore would keep the bar invisible.
   UndoLeftoverTaskbarState();
   RestoreDirtyWorkAreas();
+  ClearDisarmedWindows();
 
   RegKey key;
   if (!key.Open(HKEY_CURRENT_USER, kAppKey))
@@ -570,6 +741,14 @@ void SaveFullWorkAreaPreference(const std::wstring &deviceName,
     key.WriteDword(deviceName.c_str(), fullWorkArea ? 1u : 0u);
 }
 
+bool GetEnableBorderless() { return LoadBorderless(); }
+
+void SaveEnableBorderless(bool enable) {
+  RegKey key;
+  if (key.Create(HKEY_CURRENT_USER, kAppKey))
+    key.WriteDword(L"Borderless", enable ? 1u : 0u);
+}
+
 bool GetGlobalAutoHide() {
   APPBARDATA abd{};
   abd.cbSize = sizeof(abd);
@@ -596,6 +775,7 @@ void SetGlobalAutoHide(bool autoHide) {
 
 void ApplyPreferences() {
   RestoreAll();
+  g_borderless = LoadBorderless();
 
   auto monitors = monitor::Enumerate();
 
@@ -658,6 +838,8 @@ void Enforce() {
   if (!g_active || g_managed.empty())
     return;
 
+  RefreshCoveringWindows();
+
   POINT cursor;
   GetCursorPos(&cursor);
 
@@ -665,6 +847,7 @@ void Enforce() {
     if (!IsWindow(mt.hwnd)) {
       for (auto &bar : g_managed)
         RestoreWorkArea(bar);
+      ClearDisarmedWindows();
       g_managed.clear();
       g_active = false;
       return;
@@ -686,6 +869,8 @@ void Enforce() {
 
       if (!inHotZone && !cursorInTaskbar)
         DoHide(mt);
+      else if (g_borderless)
+        KeepTaskbarAbove(mt);
     }
   }
 }
@@ -698,6 +883,7 @@ void RestoreAll() {
   }
   g_managed.clear();
   g_active = false;
+  ClearDisarmedWindows();
   ClearPrimaryDirty();
 }
 

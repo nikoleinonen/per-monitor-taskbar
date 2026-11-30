@@ -19,7 +19,7 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
   if (GetLastError() == ERROR_ALREADY_EXISTS) {
     HWND prev = FindWindowW(L"PerMonitorTaskbarHost", nullptr);
     if (prev)
-      PostMessageW(prev, WM_APP + 1, 0, 0); // kShowSettingsMsg
+      PostMessageW(prev, Application::kShowSettingsMsg, 0, 0);
     CloseHandle(mutex);
     return 0;
   }
